@@ -73,6 +73,19 @@ class TestClauseDualRetriever(unittest.TestCase):
                     status="ACTIVE",
                     raw_text="标段LOT-A实际工程量偏差超过±15%时，超出部分综合单价按招标控制价下浮5%重新组价。",
                 ),
+                TenderClauseRecord(
+                    clause_id="CL-STEEL-SIBLING",
+                    lot_code="LOT-A",
+                    security_level="BIDDER_ONLY",
+                    boq_code="010401001002",
+                    chapter_ref="预埋铁件制作安装",
+                    revision_no=1,
+                    effective_from="2026-05-01T00:00:00Z",
+                    effective_until=None,
+                    superseded_by=None,
+                    status="ACTIVE",
+                    raw_text="标段LOT-A清单010401001002预埋铁件制作安装按设计图示尺寸以质量吨计量，套用金属结构工程子目。",
+                ),
             ]
         )
         self.timeline.upsert_acl_grant(
@@ -177,6 +190,67 @@ class TestClauseDualRetriever(unittest.TestCase):
         out = self.retriever.retrieve(q, acl_dec, token, top_k=2)
         self.assertGreater(len(out.hits), 0)
         self.assertEqual(out.hits[0].clause.clause_id, "CL-BOND")
+
+    def test_inherited_boq_code_never_hard_filters_other_clauses(self) -> None:
+        """历史继承编码只作弱加权：转问别的议题时，不同清单的相关条款不得被整条滤掉。"""
+        token = self.timeline.current_version_token()
+        acl_dec = self.acl.filter_for_principal("eng_a", "LOT-A", version_token=token)
+        history = ["请核对标段LOT-A清单项010401001001盾构管片钢筋主材价差调整规则。"]
+        # 转向履约保函议题，旧编码 010401001001 不应硬筛掉 CL-BOND(010402003001)
+        q = self.normalizer.resolve_query("另外，履约保函有效期到什么时候？", history=history)
+        self.assertEqual(q.scoping_boq_codes, ())
+        self.assertTrue(q.topic_shift_detected)
+        out = self.retriever.retrieve(q, acl_dec, token, top_k=4)
+        hit_ids = [h.clause.clause_id for h in out.hits]
+        self.assertIn("CL-BOND", hit_ids)
+        self.assertEqual(hit_ids[0], "CL-BOND")
+
+    def test_explicit_code_does_not_drop_mismatched_candidates_but_downranks(self) -> None:
+        """明写编码仍限定范围（范围外降权靠后），但编码不符的候选不整条删除。"""
+        token = self.timeline.current_version_token()
+        acl_dec = self.acl.filter_for_principal("eng_a", "LOT-A", version_token=token)
+        q = self.normalizer.resolve_query(
+            "核查清单010402003001对应履约保函条款", explicit_lot_code="LOT-A"
+        )
+        self.assertEqual(q.scoping_boq_codes, ("010402003001",))
+        out = self.retriever.retrieve(q, acl_dec, token, top_k=4)
+        hit_ids = [h.clause.clause_id for h in out.hits]
+        # 明写编码条款排首位
+        self.assertEqual(hit_ids[0], "CL-BOND")
+        # 编码不符的其他条款若通过相关性门限仍可保留，未被整条硬滤
+        bond_rank_score = out.hits[0].rrf_score
+        for hit in out.hits[1:]:
+            self.assertLessEqual(hit.rrf_score, bond_rank_score)
+
+    def test_parent_boq_code_recalls_child_line_items(self) -> None:
+        """明写父级编码 010401 时，其下细目 010401001001/002 都应进入召回并优先于跨章条款。"""
+        token = self.timeline.current_version_token()
+        acl_dec = self.acl.filter_for_principal("eng_a", "LOT-A", version_token=token)
+        q = self.normalizer.resolve_query("标段LOT-A清单010401本章各分项工程计量计价规则有哪些？")
+        self.assertEqual(q.scoping_boq_codes, ("010401",))
+        out = self.retriever.retrieve(q, acl_dec, token, top_k=4)
+        hit_ids = [h.clause.clause_id for h in out.hits]
+        self.assertIn("CL-PRICE-ADJ", hit_ids)
+        self.assertIn("CL-STEEL-SIBLING", hit_ids)
+        # 父级范围外的履约保函条款即便命中也应排在两个同父级细目之后
+        self.assertLess(
+            hit_ids.index("CL-PRICE-ADJ"),
+            hit_ids.index("CL-BOND") if "CL-BOND" in hit_ids else len(hit_ids),
+        )
+
+    def test_boq_scope_prefix_hierarchy_matching(self) -> None:
+        """层级匹配纯函数：父级前缀覆盖子细目，跨章编码不覆盖。"""
+        from tender_rag_vault.clause_dual_retriever.hybrid_ranker import (
+            build_boq_scope_prefixes,
+            clause_within_boq_scope,
+        )
+
+        prefixes = build_boq_scope_prefixes(("010401",))
+        self.assertTrue(clause_within_boq_scope("010401001001", prefixes))
+        self.assertTrue(clause_within_boq_scope("010401001002", prefixes))
+        self.assertFalse(clause_within_boq_scope("030402008001", prefixes))
+        # 无范围信号时不做任何限定
+        self.assertFalse(clause_within_boq_scope("010401001001", set()))
 
 
 if __name__ == "__main__":

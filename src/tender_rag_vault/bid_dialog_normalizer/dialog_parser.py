@@ -11,6 +11,8 @@ ZERO_WIDTH_CHARS = frozenset({"\u200b", "\u200c", "\u200d", "\ufeff", "\u2060", 
 LOT_CODE_PATTERN = re.compile(r"(?<![A-Za-z0-9])LOT[-_ ]?([A-Z0-9]{1,6})(?![A-Za-z0-9])", re.IGNORECASE)
 CN_LOT_PATTERN = re.compile(r"(?<![A-Za-z0-9])([A-Z0-9]{1,4})\s*标段|标段\s*([A-Z0-9]{1,4})(?![A-Za-z0-9])", re.IGNORECASE)
 BOQ_CODE_PATTERN = re.compile(r"(?<!\d)(\d{9,12})(?!\d)")
+# 父级清单编码（章/节层级，6-8 位）仅在"清单/清单项/编码"上下文后采信，避免误抓普通数字
+BOQ_PARENT_PATTERN = re.compile(r"(?:清单(?:项|目)?|编码)\s*[:：]?\s*(\d{6,8})(?!\d)")
 SENTENCE_BOUNDARY_RE = re.compile(r"[。；;！？!\n]+")
 ASCII_WORD_RE = re.compile(r"[a-z0-9][a-z0-9._%-]*")
 CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
@@ -18,6 +20,21 @@ CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]+")
 LOT_PRONOUNS = ("该标段", "前述标段", "上述标段", "这个标段", "此标段", "本标段")
 BOQ_PRONOUNS = ("该清单", "前述清单", "这个清单项", "该清单项", "上述清单", "此清单")
 TOPIC_PRONOUNS = ("这个比例", "该比例", "前述规定", "最新规定", "上述系数", "这个条款")
+# 明确转向标记：出现这些措辞表示造价师主动切换议题/清单，历史编码不得再划范围
+TOPIC_SHIFT_MARKERS = (
+    "另外",
+    "再问",
+    "换个",
+    "另一",
+    "别的",
+    "转向",
+    "改问",
+    "顺便问",
+    "还有一个问题",
+    "下一个问题",
+    "至于",
+    "那么关于",
+)
 
 ENGINEERING_TOPICS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("主材价差调整", ("调差", "价差", "主材", "波动", "信息价", "钢筋", "混凝土")),
@@ -121,8 +138,13 @@ def extract_lot_codes(normalized_text: str) -> tuple[str, ...]:
 
 def extract_boq_codes(normalized_text: str) -> tuple[str, ...]:
     found: list[str] = []
+    # 先抽取 9-12 位完整子目编码，再补抽"清单"上下文后的 6-8 位父级编码
     for match in BOQ_CODE_PATTERN.finditer(normalized_text):
         code = match.group(0)
+        if code not in found:
+            found.append(code)
+    for match in BOQ_PARENT_PATTERN.finditer(normalized_text):
+        code = match.group(1)
         if code not in found:
             found.append(code)
     return tuple(found)
@@ -206,12 +228,35 @@ def _append_segment(
     )
 
 
+def detect_topic_shift(normalized_text: str, current_topics: tuple[str, ...]) -> bool:
+    """判断本轮追问是否明确转向别的议题/清单。
+
+    两种信号满足其一即视为转向：
+    1. 字面出现显式转向措辞（"另外问一下"、"换个清单"等）；
+    2. 本轮自带可识别业务主题，且没有任何回指代词（说明在开启新议题而非承接旧编码）。
+    """
+    if any(marker in normalized_text for marker in TOPIC_SHIFT_MARKERS):
+        return True
+    has_back_reference = any(
+        p in normalized_text
+        for p in LOT_PRONOUNS + BOQ_PRONOUNS + TOPIC_PRONOUNS
+    )
+    return bool(current_topics) and not has_back_reference
+
+
 def resolve_dialog_query(
     current_query: str,
     history: list[str] | tuple[str, ...] = (),
     explicit_lot_code: str | None = None,
 ) -> ResolvedBidQuery:
-    """结合历史评标追问补全省略的标段、清单编码与业务主题。"""
+    """结合历史评标追问补全省略的标段、清单编码与业务主题。
+
+    编码继承遵循"显式优先、回指才继承、转向即甩开"：
+    - 本轮字面明写的编码进入 ``explicit_*``，是检索范围约束的唯一合法来源；
+    - 仅当本轮出现回指代词且自身缺编码时，才从历史继承到 ``inherited_*``，
+      继承编码只作弱相关信号，不参与硬筛；
+    - 检测到明确转向且本轮未回指旧编码时，整体甩开历史编码，防止旧编码污染新议题召回。
+    """
     current_mapping = build_origin_mapping(current_query)
     norm_current = current_mapping.normalized_text
     turns = tuple(
@@ -220,48 +265,59 @@ def resolve_dialog_query(
         if msg and msg.strip()
     )
 
+    # 本轮字面明写的编码：造价师本次意图的直接证据
     cur_lots = extract_lot_codes(norm_current)
     cur_boqs = extract_boq_codes(norm_current)
     cur_topics = extract_topics(norm_current)
+    explicit_lot = cur_lots[0] if cur_lots else None
+    explicit_boqs: list[str] = list(cur_boqs)
 
-    resolved_lot = cur_lots[0] if cur_lots else None
-    resolved_boqs = list(cur_boqs)
-    resolved_topics = list(cur_topics)
+    topic_shift = detect_topic_shift(norm_current, cur_topics)
+    has_lot_pronoun = any(p in norm_current for p in LOT_PRONOUNS)
+    has_boq_pronoun = any(p in norm_current for p in BOQ_PRONOUNS)
+    has_topic_pronoun = any(p in norm_current for p in TOPIC_PRONOUNS)
+
+    # 只有真正用代词回指时才允许继承；明确转向时禁止把旧编码带进来
+    inherited_lot: str | None = None
+    inherited_boqs: list[str] = []
+    inherited_topics: list[str] = []
     inherited_turn: int | None = None
     coref_applied = False
 
-    needs_lot = resolved_lot is None and (
-        any(p in norm_current for p in LOT_PRONOUNS) or bool(turns)
-    )
-    needs_boq = not resolved_boqs and (
-        any(p in norm_current for p in BOQ_PRONOUNS) or any(p in norm_current for p in TOPIC_PRONOUNS)
-    )
-    needs_topic = not resolved_topics and any(p in norm_current for p in TOPIC_PRONOUNS)
+    allow_lot_inherit = explicit_lot is None and has_lot_pronoun and not topic_shift
+    allow_boq_inherit = not explicit_boqs and (has_boq_pronoun or has_topic_pronoun) and not topic_shift
+    allow_topic_inherit = not cur_topics and has_topic_pronoun and not topic_shift
 
     for turn in reversed(turns):
-        if needs_lot and resolved_lot is None:
+        if allow_lot_inherit and inherited_lot is None:
             hist_lots = extract_lot_codes(turn.utterance)
             if hist_lots:
-                resolved_lot = hist_lots[0]
+                inherited_lot = hist_lots[0]
                 inherited_turn = turn.turn_index
                 coref_applied = True
-        if needs_boq and not resolved_boqs:
+        if allow_boq_inherit and not inherited_boqs:
             hist_boqs = extract_boq_codes(turn.utterance)
             if hist_boqs:
-                resolved_boqs.extend(hist_boqs)
+                inherited_boqs.extend(hist_boqs)
                 if inherited_turn is None:
                     inherited_turn = turn.turn_index
                 coref_applied = True
-        if needs_topic and not resolved_topics:
+        if allow_topic_inherit and not inherited_topics:
             hist_topics = extract_topics(turn.utterance)
             if hist_topics:
-                resolved_topics.extend(hist_topics)
+                inherited_topics.extend(hist_topics)
                 if inherited_turn is None:
                     inherited_turn = turn.turn_index
                 coref_applied = True
 
+    resolved_lot = explicit_lot or inherited_lot
     if resolved_lot is None and explicit_lot_code:
-        resolved_lot = explicit_lot_code.strip().upper()
+        # API/CLI 显式传入的 lot 同样视为本次请求明写的范围
+        explicit_lot = explicit_lot_code.strip().upper()
+        resolved_lot = explicit_lot
+
+    resolved_boqs = list(dict.fromkeys(explicit_boqs + inherited_boqs))
+    resolved_topics = list(dict.fromkeys(list(cur_topics) + inherited_topics))
 
     resolved_text = norm_current
     if norm_current:
@@ -291,4 +347,9 @@ def resolve_dialog_query(
         query_tokens=tokens,
         mapping=current_mapping,
         history_turns=turns,
+        explicit_lot_code=explicit_lot,
+        explicit_boq_codes=tuple(dict.fromkeys(explicit_boqs)),
+        inherited_lot_code=inherited_lot,
+        inherited_boq_codes=tuple(dict.fromkeys(inherited_boqs)),
+        topic_shift_detected=topic_shift,
     )

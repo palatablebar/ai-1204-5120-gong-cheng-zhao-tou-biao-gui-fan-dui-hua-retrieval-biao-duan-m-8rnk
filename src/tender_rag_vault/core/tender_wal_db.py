@@ -24,6 +24,9 @@ DEFAULT_POLICY: dict[str, Any] = {
         "vector_dim": 64,
         "default_top_k": 5,
         "min_fused_score": 0.005,
+        "boq_in_scope_boost": 1.25,
+        "boq_out_of_scope_penalty": 0.12,
+        "boq_inherited_boost": 1.15,
     },
     "security": {
         "levels": {

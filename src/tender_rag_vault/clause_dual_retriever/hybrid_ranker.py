@@ -37,6 +37,71 @@ CONCEPT_CHANNELS: tuple[tuple[int, tuple[str, ...]], ...] = (
     (11, ("LOT-B", "lot-b", "标段B")),
 )
 
+# 工程量清单编码父子层级（GB50500 风格 12 位编码：章/节/分项/子目）。
+# 造价师明写父级编码时，其下全部细目都应进入召回范围。
+BOQ_HIERARCHY_PREFIXES: tuple[int, ...] = (6, 9, 10, 11, 12)
+# 明写编码范围内的条款给予融合加权，使父级/同清单细目稳定排在跨清单候选之前
+IN_SCOPE_RRF_BOOST = 1.25
+# 明写编码范围外的条款不整条删除，仅做强软降权，保证编码不符的候选仍可在范围内无强匹配时补位
+OUT_OF_SCOPE_RRF_PENALTY = 0.12
+# 继承自历史轮次的编码只作弱相关加权，绝不参与范围限定
+INHERITED_CODE_BOOST = 1.15
+
+
+def _boq_prefixes(code: str) -> set[str]:
+    """返回一条清单编码的全部层级前缀（含自身），用于父子挂载匹配。"""
+    digits = "".join(ch for ch in code if ch.isdigit())
+    if not digits:
+        return set()
+    return {digits[:length] for length in BOQ_HIERARCHY_PREFIXES if length <= len(digits)}
+
+
+def build_boq_scope_prefixes(scoping_codes: Sequence[str]) -> set[str]:
+    """把明写编码展开为层级前缀集合：父级编码自动带出其下所有细目。"""
+    prefixes: set[str] = set()
+    for code in scoping_codes:
+        prefixes.update(_boq_prefixes(code))
+    return prefixes
+
+
+def clause_within_boq_scope(clause_boq_code: str, scope_prefixes: set[str]) -> bool:
+    """判断条款编码是否落在明写编码（含父级带出的细目）范围内。"""
+    if not scope_prefixes or not clause_boq_code:
+        return False
+    digits = "".join(ch for ch in clause_boq_code if ch.isdigit())
+    return any(digits.startswith(prefix) or prefix.startswith(digits) for prefix in scope_prefixes)
+
+
+def code_soft_scope_weight(
+    clause_boq_code: str,
+    scoping_codes: Sequence[str],
+    inherited_codes: Sequence[str],
+    in_scope_boost: float = IN_SCOPE_RRF_BOOST,
+    out_of_scope_penalty: float = OUT_OF_SCOPE_RRF_PENALTY,
+    inherited_boost: float = INHERITED_CODE_BOOST,
+) -> float:
+    """计算编码层面的软权重。
+
+    - 无任何编码信号：中性权重 1.0，完全交给 BM25/语义排序；
+    - 命中本轮明写编码（含父子层级）：融合加权，使同清单/父级细目稳定优先；
+    - 仅有继承编码：不作为范围，命中给弱加权，未命中保持中性；
+    - 明写范围之外：强软降权而非整条滤除，保留跨细目在范围内无强匹配时补位的可能。
+    """
+    if not scoping_codes and not inherited_codes:
+        return 1.0
+
+    if scoping_codes:
+        scope_prefixes = build_boq_scope_prefixes(scoping_codes)
+        if clause_within_boq_scope(clause_boq_code, scope_prefixes):
+            return in_scope_boost
+        return out_of_scope_penalty
+
+    if inherited_codes:
+        inherited_prefixes = build_boq_scope_prefixes(inherited_codes)
+        if clause_within_boq_scope(clause_boq_code, inherited_prefixes):
+            return inherited_boost
+    return 1.0
+
 
 def sanitize_finite(value: float, fallback: float = 0.0) -> float:
     """剔除 NaN/Inf 非有限浮点，确保后续评分可比较。"""
@@ -232,6 +297,10 @@ def rank_with_rrf_fusion(
     rrf_k = max(1.0, sanitize_finite(float(ret_cfg.get("rrf_k", 60.0)), 60.0))
     w_bm25 = max(0.0, sanitize_finite(float(ret_cfg.get("bm25_weight", 0.52)), 0.52))
     w_sem = max(0.0, sanitize_finite(float(ret_cfg.get("semantic_weight", 0.48)), 0.48))
+    min_fused = max(0.0, sanitize_finite(float(ret_cfg.get("min_fused_score", 0.005)), 0.005))
+    in_scope_boost = max(1.0, sanitize_finite(float(ret_cfg.get("boq_in_scope_boost", IN_SCOPE_RRF_BOOST)), IN_SCOPE_RRF_BOOST))
+    out_of_scope_penalty = min(1.0, max(0.0, sanitize_finite(float(ret_cfg.get("boq_out_of_scope_penalty", OUT_OF_SCOPE_RRF_PENALTY)), OUT_OF_SCOPE_RRF_PENALTY)))
+    inherited_boost = max(1.0, sanitize_finite(float(ret_cfg.get("boq_inherited_boost", INHERITED_CODE_BOOST)), INHERITED_CODE_BOOST))
     limit = int(top_k if top_k is not None else ret_cfg.get("default_top_k", 5))
     limit = max(1, limit)
 
@@ -260,6 +329,8 @@ def rank_with_rrf_fusion(
     sem_ranks = {doc_idx: rank for rank, doc_idx in enumerate(sem_order, start=1)}
 
     rrf_scores: list[float] = []
+    scoping_codes = resolved_query.scoping_boq_codes
+    inherited_codes = resolved_query.inherited_boq_codes
     for i in range(n_docs):
         r_b = bm25_ranks[i]
         r_s = sem_ranks[i]
@@ -267,6 +338,16 @@ def rank_with_rrf_fusion(
         # 对零词汇命中且近零语义相似的噪声条款做轻微衰减，避免无关条款误排高位
         if bm25_raw[i] <= 1e-12 and sem_raw[i] <= 0.08:
             score *= 0.25
+        # 编码软限定：明写编码（含父级带出细目）范围外只降权不整条删除；
+        # 历史继承编码仅作弱加权，绝不作为硬范围，避免转议题后召回退化。
+        score *= code_soft_scope_weight(
+            clause_boq_code=index.clauses[i].boq_code,
+            scoping_codes=scoping_codes,
+            inherited_codes=inherited_codes,
+            in_scope_boost=in_scope_boost,
+            out_of_scope_penalty=out_of_scope_penalty,
+            inherited_boost=inherited_boost,
+        )
         rrf_scores.append(sanitize_finite(score, 0.0))
 
     probs = stable_softmax(rrf_scores, temperature=0.02)
@@ -275,7 +356,6 @@ def rank_with_rrf_fusion(
         key=lambda i: (-rrf_scores[i], -sem_raw[i], -bm25_raw[i], index.clauses[i].clause_id),
     )
 
-    requested_boqs = set(resolved_query.detected_boq_codes)
     top_bm25 = max(bm25_raw, default=0.0)
     top_sem = max(sem_raw, default=0.0)
     hits: list[DualRetrievalHit] = []
@@ -283,7 +363,7 @@ def rank_with_rrf_fusion(
         if len(hits) >= limit:
             break
         clause = index.clauses[i]
-        if requested_boqs and clause.boq_code and clause.boq_code not in requested_boqs:
+        if rrf_scores[i] < min_fused:
             continue
         if bm25_raw[i] <= 1e-12 and sem_raw[i] <= 0.12:
             continue

@@ -83,6 +83,76 @@ class TestBidDialogNormalizer(unittest.TestCase):
         self.assertFalse(self.svc.verify_raw_span(raw, 0, 5, "篡改文本!"))
         self.assertIsNone(self.svc.locate_normalized_excerpt_in_raw(raw, "不存在的条款片段"))
 
+    def test_explicit_codes_separated_from_inherited_codes(self) -> None:
+        """本轮明写编码进入 explicit，代词回指继承的编码进入 inherited，二者来源可区分。"""
+        history = [
+            "请核对标段LOT-A清单项010401001001盾构管片钢筋主材价差调整规则。",
+        ]
+        resolved = self.svc.resolve_query(
+            current_query="前述标段该清单的这个比例最新规定是什么？",
+            history=history,
+        )
+        self.assertEqual(resolved.explicit_boq_codes, ())
+        self.assertEqual(resolved.inherited_boq_codes, ("010401001001",))
+        # 可用于检索范围限定的只有本轮明写编码；继承编码无权划范围
+        self.assertEqual(resolved.scoping_boq_codes, ())
+        self.assertIn("010401001001", resolved.detected_boq_codes)
+
+    def test_history_without_pronoun_does_not_inherit_old_codes(self) -> None:
+        """没有回指代词时，即便存在历史轮次也不得把旧编码带进新问题。"""
+        history = [
+            "请核对标段LOT-A清单项010401001001盾构管片钢筋主材价差调整规则。",
+        ]
+        resolved = self.svc.resolve_query(
+            current_query="履约保函有效期到什么时候？",
+            history=history,
+        )
+        self.assertEqual(resolved.inherited_boq_codes, ())
+        self.assertEqual(resolved.explicit_boq_codes, ())
+        self.assertEqual(resolved.detected_boq_codes, ())
+        self.assertTrue(resolved.topic_shift_detected)
+
+    def test_explicit_topic_shift_drops_inherited_codes(self) -> None:
+        """明确转向（'另外/换个'等措辞且自带新议题）时甩开历史编码，防止旧编码污染召回。"""
+        history = [
+            "请核对标段LOT-A清单项010401001001盾构管片钢筋主材价差调整规则。",
+        ]
+        shifted = self.svc.resolve_query(
+            current_query="另外，履约保函有效期到什么时候？",
+            history=history,
+        )
+        self.assertTrue(shifted.topic_shift_detected)
+        self.assertEqual(shifted.inherited_boq_codes, ())
+        self.assertEqual(shifted.scoping_boq_codes, ())
+
+        # 显式给出新编码的转向：新编码成为范围，旧编码不残留
+        shifted_new_code = self.svc.resolve_query(
+            current_query="换个清单，010402003001的履约担保怎么规定？",
+            history=history,
+        )
+        self.assertTrue(shifted_new_code.topic_shift_detected)
+        self.assertEqual(shifted_new_code.explicit_boq_codes, ("010402003001",))
+        self.assertEqual(shifted_new_code.inherited_boq_codes, ())
+        self.assertEqual(shifted_new_code.scoping_boq_codes, ("010402003001",))
+
+    def test_parent_boq_code_extracted_only_in_listing_context(self) -> None:
+        """6-8 位父级清单编码在'清单'上下文中可识别，裸普通数字不被误抽为编码。"""
+        parent = self.svc.resolve_query("标段LOT-A清单010401主材价差如何调整？")
+        self.assertEqual(parent.explicit_boq_codes, ("010401",))
+
+        noise = self.svc.resolve_query("履约保函按合同价10%提交，有效期28日。")
+        self.assertEqual(noise.explicit_boq_codes, ())
+
+    def test_explicit_lot_argument_marked_as_explicit_scope(self) -> None:
+        """API/CLI 显式传入的 lot_code 归入明写范围而非继承。"""
+        resolved = self.svc.resolve_query(
+            current_query="履约保函有效期到什么时候？",
+            history=[],
+            explicit_lot_code="lot-b",
+        )
+        self.assertEqual(resolved.explicit_lot_code, "LOT-B")
+        self.assertEqual(resolved.inherited_lot_code, None)
+
 
 if __name__ == "__main__":
     unittest.main()
